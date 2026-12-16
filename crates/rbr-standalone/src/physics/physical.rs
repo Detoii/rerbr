@@ -907,24 +907,25 @@ pub fn start_hold(control: CarControl, start_pending: bool) -> CarControl {
     }
 }
 
+/// The velocity at the centre of gravity projected onto the car's own -Y and +X axes.
+fn driving_sample(pose: CarPose, parameter: f32, track: &[DriveLineRecord]) -> StepSample {
+    let along = |axis: [f32; 3]| (0..3).map(|i| pose.velocity[i] * axis[i]).sum::<f32>();
+    let state = super::CarState {
+        driveline_parameter: parameter,
+        velocity: pose.velocity,
+        position: pose.position,
+        notify_a_speed: along(pose.forward()),
+    };
+    StepSample { stick_lateral_speed: Some(along(pose.rotate([1.0, 0.0, 0.0]))), ..state.sample(track) }
+}
+
 impl PhysicsStep for PhysicalStep<'_, '_> {
     fn step(&mut self, control: Option<CarControl>, _index: u32, inside_step: &mut dyn FnMut(StepSample)) {
         let control = self.car.assisted(start_hold(control.unwrap_or_default(), self.start_pending));
         self.car.step(self.dt, control, self.world);
         self.car.after_assisted_step(self.dt, self.world);
-        let pose = self.car.pose();
+        let sample = driving_sample(self.car.pose(), self.car.parameter(), self.track);
         let outside_assistance = self.car.take_outside_assistance();
-        let sample = super::CarState {
-            driveline_parameter: self.car.parameter(),
-            velocity: pose.velocity,
-            position: pose.position,
-            // `CCar` +0x15f8: the body's forward velocity (`-MB560[1]`).
-            notify_a_speed: {
-                let forward = pose.forward();
-                (0..3).map(|i| pose.velocity[i] * forward[i]).sum()
-            },
-        }
-        .sample(self.track);
         inside_step(StepSample { outside_assistance, ..sample });
     }
 
@@ -1083,6 +1084,64 @@ mod tests {
         assert!(s.step(&sound(0.0), true, [0.0; 4], frame, || 0).0.is_empty());
         let (out, calls) = s.step(&sound(0.3), true, [0.0; 4], frame, || 0);
         assert!(!out.is_empty() && calls.is_empty(), "{out:?} {calls:?}");
+    }
+
+    #[test]
+    fn physical_slide_releases_the_stick_in_the_cars_frame() {
+        use super::{CarControl, CarPose, PhysicsStep, StepSample};
+        use rbr_formats::markers::StageMarkers;
+        use rbr_gameplay::filter::Grid;
+        use rbr_gameplay::game::{FrameInput, Game};
+        use rbr_gameplay::ini::Ini;
+        use rbr_gameplay::markers::MarkerSettings;
+        use rbr_gameplay::stage::Stage;
+        use rbr_gameplay::steering::{Steering, Stick, BUTTON_CELL, STICK_CELL};
+
+        struct Motion(StepSample);
+        impl PhysicsStep for Motion {
+            fn step(&mut self, _: Option<CarControl>, _: u32, inside_step: &mut dyn FnMut(StepSample)) {
+                inside_step(self.0);
+            }
+        }
+
+        let stick = Stick::default();
+        let drive = |slip: f32, cell| {
+            // Pitch and yaw keep the test independent of the world's horizontal axes. Vertical
+            // motion in the car's frame must not change the slip angle.
+            let mut pose = CarPose {
+                position: [0.0; 3],
+                orientation: glam::Quat::from_euler(glam::EulerRot::ZYX, 1.2, 0.3, -0.2).to_array(),
+                velocity: [0.0; 3],
+            };
+            pose.velocity = pose.rotate([25.0 * slip.to_radians().tan(), -25.0, 6.0]);
+            let mut physics = Motion(super::driving_sample(pose, 0.0, &[]));
+            let dt = 0.007_f32;
+            let mut game = Game::new(
+                Stage::driving(11, 5),
+                Grid::from_settings(&Ini::parse("")),
+                &StageMarkers { keys: Vec::new() },
+                Vec::new(),
+                dt,
+                0.0,
+                MarkerSettings::default(),
+            );
+            game.set_steering(Steering { stick: Some(stick), keys: Some(stick.rates) });
+            let mut input = FrameInput::default();
+            input.raw.select[0] = cell;
+            input.raw.channels[0] = if cell == STICK_CELL { 0.5 } else { 1.0 };
+            let mut output = 0.0;
+            for i in 1..=120 {
+                let frame = game.frame(f64::from(dt) * f64::from(i), input, &mut physics);
+                output = frame.substeps.last().unwrap().control.unwrap().steering;
+            }
+            output
+        };
+        for slip in [0.0, -20.0, 20.0, -40.0, 40.0, 55.0] {
+            let actual = drive(slip, STICK_CELL);
+            let expected = stick.preview(25.0, slip).target(0.5);
+            assert!((actual - expected).abs() < 1e-5, "{slip}°: {actual} vs {expected}");
+        }
+        assert!((drive(40.0, BUTTON_CELL) - drive(0.0, BUTTON_CELL)).abs() < 1e-5);
     }
 
     #[test]
